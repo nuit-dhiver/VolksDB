@@ -45,7 +45,7 @@ struct CollectionEntity: AppEntity, IndexedEntity {
     }
 
     init(_ collection: Collection) {
-        self.init(id: collection.id, name: collection.name, entryCount: collection.entries.count)
+        self.init(id: collection.id, name: collection.name, entryCount: collection.allEntries.count)
     }
 }
 
@@ -55,7 +55,17 @@ struct CollectionQuery: EntityStringQuery, EnumerableEntityQuery {
     @MainActor
     func entities(for identifiers: [CollectionEntity.ID]) async throws -> [CollectionEntity] {
         let store = FolkStore(container: container)
-        return identifiers.compactMap(store.collection(id:)).map(CollectionEntity.init)
+        var missing: [String] = []
+        // Answer with the identifier asked for, even when it resolves through a merge to another collection
+        let found = identifiers.compactMap { id in
+            if let collection = store.collection(id: id) {
+                return CollectionEntity(id: id, name: collection.name, entryCount: collection.allEntries.count)
+            }
+            missing.append(id)
+            return nil
+        }
+        store.deindex(collectionIDs: missing) // A stale Spotlight item, if anything
+        return found
     }
 
     @MainActor

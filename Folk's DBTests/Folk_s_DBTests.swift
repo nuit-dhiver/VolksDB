@@ -141,9 +141,9 @@ struct FolkStoreTests {
 
         clock.advance(2)
         #expect(store.value("weather", in: cache) == nil)
-        #expect(cache.entries.count == 1) // reads don't delete; purgeExpired does
+        #expect(cache.allEntries.count == 1) // reads don't delete; purgeExpired does
         #expect(store.purgeExpired() == 1)
-        #expect(cache.entries.isEmpty)
+        #expect(cache.allEntries.isEmpty)
     }
 
     @Test func expiredKeysCanBeReusedBeforePurge() throws {
@@ -161,7 +161,7 @@ struct FolkStoreTests {
 
         try store.renameKey("c", to: "b", in: cache)
         #expect(store.value("b", in: cache) == .string("keep"))
-        #expect(cache.entries.count == 2)
+        #expect(cache.allEntries.count == 2)
     }
 
     @Test func writingAWholeValueClearsExpiryButFieldWritesKeepIt() throws {
@@ -182,7 +182,7 @@ struct FolkStoreTests {
         try store.set(.text("c"), for: "c", in: cache)
         clock.advance(50)
         #expect(store.purgeExpired() == 1)
-        #expect(cache.entries.map(\.key).sorted() == ["b", "c"])
+        #expect(cache.allEntries.map(\.key).sorted() == ["b", "c"])
     }
 
     // MARK: Numbers
@@ -411,6 +411,290 @@ struct LegacyMigratorTests {
         // Running again changes nothing
         #expect(try LegacyMigrator.migrate(context) == 0)
         #expect(try context.fetchCount(FetchDescriptor<Entry>()) == 3)
+    }
+}
+
+@MainActor
+struct SyncMergerTests {
+    let container = Persistence.inMemory()
+    let clock = TestClock()
+    var context: ModelContext { container.mainContext }
+    var store: FolkStore {
+        let clock = clock
+        return FolkStore(container: container, indexesSpotlight: false, now: { clock.now })
+    }
+
+    /// Inserts a row the way a CloudKit import does: past FolkStore, without any uniqueness check.
+    @discardableResult
+    private func importEntry(_ key: String, _ value: TypedValue, in collection: Collection, updated offset: TimeInterval) -> Entry {
+        let entry = Entry(key: key, value: value, collectionID: collection.id, now: clock.now.addingTimeInterval(offset))
+        context.insert(entry)
+        entry.collection = collection
+        return entry
+    }
+
+    private func importCollection(id: String, name: String) -> Collection {
+        let collection = Collection(id: id, name: name)
+        context.insert(collection)
+        return collection
+    }
+
+    @Test func schemaIsCloudKitCompatible() {
+        for entity in Schema(Persistence.schema).entities {
+            for attribute in entity.attributes {
+                #expect(!attribute.isUnique, "\(entity.name).\(attribute.name) is unique")
+                #expect(attribute.isOptional || attribute.defaultValue != nil, "\(entity.name).\(attribute.name) needs a default")
+            }
+            for relationship in entity.relationships {
+                #expect(relationship.isOptional, "\(entity.name).\(relationship.name) must be optional")
+            }
+        }
+    }
+
+    @Test func newestDuplicateEntryWins() throws {
+        let collection = try store.createCollection(name: "C")
+        importEntry("k", .number(1), in: collection, updated: 0)
+        importEntry("k", .number(2), in: collection, updated: 5)
+        importEntry("k", .number(3), in: collection, updated: -5)
+        try context.save()
+        #expect(store.value("k", in: collection) == .number(2)) // Reads the newest even before merging
+
+        let result = try SyncMerger(context: context).merge()
+        #expect(try context.fetchCount(FetchDescriptor<Entry>()) == 1)
+        #expect(store.value("k", in: collection) == .number(2))
+        #expect(result.removedLookupKeys.isEmpty)
+
+        // Running again changes nothing
+        #expect(try SyncMerger(context: context).merge().isEmpty)
+    }
+
+    @Test func scopedMergeOnlyChecksGivenKeys() throws {
+        let collection = try store.createCollection(name: "C")
+        importEntry("a", .number(1), in: collection, updated: 0)
+        importEntry("a", .number(2), in: collection, updated: 1)
+        importEntry("b", .number(1), in: collection, updated: 0)
+        importEntry("b", .number(2), in: collection, updated: 1)
+        try context.save()
+
+        try SyncMerger(context: context).merge(lookupKeys: [Entry.lookupKey(collectionID: collection.id, key: "a")])
+        #expect(try context.fetchCount(FetchDescriptor<Entry>()) == 3)
+        try SyncMerger(context: context).merge()
+        #expect(try context.fetchCount(FetchDescriptor<Entry>()) == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func sameNamedCollectionsMerge(reversed: Bool) throws {
+        // Same data in either insertion order: every device must pick the same survivor
+        let specs = [("B", "Settings"), ("A", "settings")]
+        let made = (reversed ? specs.reversed() : specs).map { importCollection(id: $0.0, name: $0.1) }
+        let a = try #require(made.first { $0.id == "A" })
+        let b = try #require(made.first { $0.id == "B" })
+        importEntry("onlyA", .text("a"), in: a, updated: 0)
+        importEntry("onlyB", .text("b"), in: b, updated: 0)
+        importEntry("both", .text("older"), in: a, updated: 0)
+        importEntry("both", .text("newer"), in: b, updated: 10)
+        try context.save()
+        let oldLookupKey = Entry.lookupKey(collectionID: "B", key: "onlyB")
+
+        let result = try SyncMerger(context: context, now: clock.now).merge()
+
+        let collections = try context.fetch(FetchDescriptor<Collection>())
+        #expect(collections.map(\.id) == ["A"])
+        #expect(collections.first?.name == "settings")
+        let survivor = try #require(store.collection(id: "A"))
+        #expect(store.keys(in: survivor) == ["both", "onlyA", "onlyB"])
+        #expect(store.value("both", in: survivor) == .string("newer"))
+        #expect(result.removedCollectionIDs == ["B"])
+        #expect(result.removedLookupKeys.contains(oldLookupKey))
+
+        // Saved Shortcuts parameters with the merged collection's IDs still resolve
+        #expect(store.collection(id: "B")?.id == "A")
+        #expect(store.entry(lookupKey: oldLookupKey)?.key == "onlyB")
+        #expect(store.collection(named: "SETTINGS")?.id == "A")
+
+        #expect(try SyncMerger(context: context).merge().isEmpty)
+        #expect(try context.fetchCount(FetchDescriptor<CollectionAlias>()) == 1)
+    }
+
+    @Test func aliasesFollowChainsAndSurviveDuplicates() throws {
+        _ = importCollection(id: "A", name: "X")
+        context.insert(CollectionAlias(oldID: "C", newID: "B", createdAt: clock.now))
+        context.insert(CollectionAlias(oldID: "B", newID: "A", createdAt: clock.now))
+        context.insert(CollectionAlias(oldID: "B", newID: "A", createdAt: clock.now))
+        context.insert(CollectionAlias(oldID: "A", newID: "C", createdAt: clock.now)) // A cycle must not hang
+        try context.save()
+        #expect(store.collection(id: "C")?.id == "A")
+
+        try SyncMerger(context: context).merge()
+        // Identical aliases stay (devices could each delete the other's copy); only self-aliases go
+        #expect(try context.fetchCount(FetchDescriptor<CollectionAlias>()) == 4)
+        #expect(store.collection(id: "C")?.id == "A")
+
+        context.insert(CollectionAlias(oldID: "D", newID: "D", createdAt: clock.now))
+        try context.save()
+        try SyncMerger(context: context).merge()
+        #expect(try context.fetchCount(FetchDescriptor<CollectionAlias>()) == 4)
+    }
+
+    @Test func exactTiesAreKeptRatherThanGuessed() throws {
+        let collection = try store.createCollection(name: "C")
+        importEntry("k", .text("same"), in: collection, updated: 0)
+        importEntry("k", .text("same"), in: collection, updated: 0)
+        let twinA = importCollection(id: "T", name: "Twin")
+        let twinB = importCollection(id: "T", name: "Twin")
+        try context.save()
+
+        let result = try SyncMerger(context: context).merge()
+        #expect(result.isEmpty)
+        #expect(try context.fetchCount(FetchDescriptor<Entry>()) == 2)
+        #expect(try context.fetch(FetchDescriptor<Collection>()).filter { $0.id == "T" }.count == 2)
+        _ = (twinA, twinB)
+
+        // Reads still see one row, and a dictionary of the collection doesn't trap
+        #expect(store.entries(in: collection).count == 1)
+        #expect(store.dictionary(of: collection) == .object(["k": .string("same")]))
+
+        // A later write updates one row, which then wins
+        clock.advance(1)
+        try store.set(.text("new"), for: "k", in: collection)
+        try SyncMerger(context: context).merge()
+        #expect(try context.fetchCount(FetchDescriptor<Entry>()) == 1)
+        #expect(store.value("k", in: collection) == .string("new"))
+    }
+
+    @Test func timestampsCompareInWholeMilliseconds() throws {
+        // CloudKit keeps milliseconds, so a sub-millisecond difference must not decide: the value does
+        let collection = try store.createCollection(name: "C")
+        let exact = importEntry("k", .text("b"), in: collection, updated: 0)
+        let finer = importEntry("k", .text("a"), in: collection, updated: 0)
+        finer.updatedAt = exact.updatedAt.addingTimeInterval(0.0004)
+        try context.save()
+        #expect(store.value("k", in: collection) == .string("b"))
+
+        try SyncMerger(context: context).merge()
+        #expect(store.value("k", in: collection) == .string("b"))
+        #expect(Entry.timestamp(Date(timeIntervalSince1970: 1.23456)) == Date(timeIntervalSince1970: 1.235))
+    }
+
+    @Test func mergeReportsWhatItDeleted() throws {
+        let a = importCollection(id: "A", name: "X")
+        let b = importCollection(id: "B", name: "x")
+        importEntry("k", .number(1), in: a, updated: 0)
+        let loser = importEntry("k", .number(2), in: b, updated: -1)
+        try context.save()
+        let ids = (b.persistentModelID, loser.persistentModelID)
+
+        let result = try SyncMerger(context: context).merge()
+        #expect(result.deletedModels == [ids.0, ids.1])
+        #expect(result.changedEntries.allSatisfy { !result.deletedModels.contains($0.persistentModelID) })
+    }
+
+    @Test func writingAnExpiredKeyReplacesTheRow() throws {
+        // Another device may purge the expired row; its delete must not remove the new value
+        let collection = try store.createCollection(name: "C")
+        try store.set(.text("old"), for: "k", in: collection, expiry: .at(clock.now.addingTimeInterval(1)))
+        let expiredID = try #require(collection.allEntries.first).persistentModelID
+        clock.advance(2)
+
+        try store.set(.text("new"), for: "k", in: collection)
+        #expect(collection.allEntries.count == 1)
+        #expect(collection.allEntries.first?.persistentModelID != expiredID)
+        #expect(store.value("k", in: collection) == .string("new"))
+    }
+
+    @Test func legacyMigrationLeavesSyncDuplicatesForMerging() throws {
+        _ = importCollection(id: "A", name: "Mood")
+        _ = importCollection(id: "B", name: "mood")
+        try context.save()
+
+        #expect(try LegacyMigrator.migrate(context) == 0)
+        #expect(Set(try context.fetch(FetchDescriptor<Collection>()).map(\.name)) == ["Mood", "mood"])
+    }
+}
+
+@MainActor
+@Suite(.serialized)
+final class SyncCoordinatorTests {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let defaults: UserDefaults
+    let suiteName = "SyncCoordinatorTests-\(UUID().uuidString)"
+    let container: ModelContainer
+
+    init() throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        // On disk, so SwiftData keeps history the way the app's store does
+        let configuration = ModelConfiguration(schema: Schema(Persistence.schema), url: directory.appendingPathComponent("test.store"), cloudKitDatabase: .none)
+        container = try ModelContainer(for: Schema(Persistence.schema), configurations: configuration)
+        defaults = try #require(UserDefaults(suiteName: suiteName))
+    }
+
+    deinit {
+        UserDefaults.standard.removePersistentDomain(forName: suiteName)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    /// Writes the way a CloudKit import does: another context, another author, past FolkStore.
+    private func importRows(_ make: (ModelContext) throws -> Void) throws {
+        let context = ModelContext(container)
+        context.author = "NSCloudKitMirroringDelegate.import"
+        try make(context)
+        try context.save()
+    }
+
+    private func entryCount(_ key: String) throws -> Int {
+        try container.mainContext.fetch(FetchDescriptor<Entry>()).filter { $0.key == key }.count
+    }
+
+    @Test func firstRunMergesEverythingThenAppliesLaterImports() throws {
+        let coordinator = SyncCoordinator(container: container, indexesSpotlight: false, defaults: defaults)
+        let store = FolkStore(container: container, indexesSpotlight: false)
+        let collection = try store.createCollection(name: "C")
+        let collectionID = collection.id
+        try store.set(.number(1), for: "first", in: collection)
+        try importRows { context in
+            let owner = try #require(try context.fetch(FetchDescriptor<Collection>()).first)
+            let entry = Entry(key: "first", value: .number(2), collectionID: collectionID, now: .now.addingTimeInterval(60))
+            context.insert(entry)
+            entry.collection = owner
+        }
+
+        coordinator.processChanges() // First run: full pass
+        #expect(try entryCount("first") == 1)
+        #expect(store.value("first", in: collection) == .number(2))
+
+        // A later import is found through history
+        try importRows { context in
+            let owner = try #require(try context.fetch(FetchDescriptor<Collection>()).first)
+            let entry = Entry(key: "first", value: .number(3), collectionID: collectionID, now: .now.addingTimeInterval(120))
+            context.insert(entry)
+            entry.collection = owner
+        }
+        coordinator.processChanges()
+        #expect(try entryCount("first") == 1)
+        #expect(store.value("first", in: collection) == .number(3))
+    }
+
+    @Test func importedSameNamedCollectionMergesThroughHistory() throws {
+        let coordinator = SyncCoordinator(container: container, indexesSpotlight: false, defaults: defaults)
+        coordinator.processChanges() // Nothing to do yet, but records where history stands
+        let store = FolkStore(container: container, indexesSpotlight: false)
+        let local = try store.createCollection(name: "Settings")
+        try store.set(.text("dark"), for: "theme", in: local)
+        let localID = local.id
+
+        try importRows { context in
+            let other = Collection(id: "0-imported", name: "settings") // Sorts first, so it absorbs the local one
+            context.insert(other)
+            let entry = Entry(key: "font", value: .text("serif"), collectionID: other.id, now: .now)
+            context.insert(entry)
+            entry.collection = other
+        }
+        coordinator.processChanges()
+
+        let collections = try container.mainContext.fetch(FetchDescriptor<Collection>())
+        #expect(collections.map(\.id) == ["0-imported"])
+        let survivor = try #require(store.collection(id: localID)) // Through the alias
+        #expect(store.keys(in: survivor) == ["font", "theme"])
     }
 }
 

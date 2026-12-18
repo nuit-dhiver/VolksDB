@@ -116,7 +116,7 @@ struct ClearCollectionIntent: AppIntent {
         let store = FolkStore(container: container)
         let model = try store.requireCollection(collection)
         if confirm {
-            try await requestConfirmation(dialog: "Delete all \(model.entries.count) keys in “\(model.name)”?")
+            try await requestConfirmation(dialog: "Delete all \(model.allEntries.count) keys in “\(model.name)”?")
         }
         return .result(value: try store.clearCollection(model))
     }
@@ -146,7 +146,7 @@ struct DeleteCollectionIntent: AppIntent {
         let store = FolkStore(container: container)
         let model = try store.requireCollection(collection)
         if confirm {
-            try await requestConfirmation(dialog: "Delete “\(model.name)” and its \(model.entries.count) keys?")
+            try await requestConfirmation(dialog: "Delete “\(model.name)” and its \(model.allEntries.count) keys?")
         }
         try store.deleteCollection(model)
         return .result()

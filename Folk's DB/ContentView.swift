@@ -19,9 +19,10 @@ struct ContentView: View {
 
     @State private var showAddCollectionSheet = false
     @State private var showImporter = false
+    @State private var showSettings = false
     @State private var path: [Route] = []
     @State private var searchText = ""
-    @State private var renaming: Collection?
+    @State private var renamingID: String? // An ID, not the model, which iCloud sync may merge away meanwhile
     @State private var newName = ""
     @State private var errorMessage: String?
 
@@ -39,13 +40,13 @@ struct ContentView: View {
                     ForEach(visibleCollections) { collection in
                         NavigationLink(value: Route.collection(id: collection.id)) {
                             LabeledContent(collection.name) {
-                                Text("\(collection.entries.count)")
+                                Text("\(collection.allEntries.count)")
                             }
                         }
                         .contextMenu {
                             Button("Rename", systemImage: "pencil") {
                                 newName = collection.name
-                                renaming = collection
+                                renamingID = collection.id
                             }
                         }
                         .swipeActions(edge: .trailing) {
@@ -78,19 +79,23 @@ struct ContentView: View {
             .navigationDestination(for: Route.self) { route in
                 switch route {
                 case let .collection(id, openKey):
-                    if let collection = store.collection(id: id) {
-                        CollectionDetailView(collection: collection, openKey: openKey)
-                    } else {
-                        ContentUnavailableView("Collection Not Found", systemImage: "tray")
-                    }
+                    CollectionDetailView(collectionID: id, openKey: openKey)
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Settings", systemImage: "gearshape") {
+                        showSettings = true
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button("Import", systemImage: "square.and.arrow.down") {
                         showImporter = true
                     }
                 }
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsView()
             }
             .sheet(isPresented: $showAddCollectionSheet) {
                 AddCollectionView { name in
@@ -100,11 +105,11 @@ struct ContentView: View {
             .fileImporter(isPresented: $showImporter, allowedContentTypes: [.json]) { result in
                 importCollection(result)
             }
-            .alert("Rename Collection", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            .alert("Rename Collection", isPresented: Binding(get: { renamingID != nil }, set: { if !$0 { renamingID = nil } })) {
                 TextField("Name", text: $newName)
                 Button("Cancel", role: .cancel) {}
                 Button("Rename") {
-                    if let renaming {
+                    if let renamingID, let renaming = store.collection(id: renamingID) {
                         do {
                             try store.renameCollection(renaming, to: newName)
                         } catch {
@@ -139,7 +144,8 @@ struct ContentView: View {
     private var canRename: Bool {
         let trimmed = newName.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return false }
-        return store.collection(named: trimmed).map { $0.id == renaming?.id } ?? true
+        let renamingID = renamingID.flatMap { store.collection(id: $0)?.id }
+        return store.collection(named: trimmed).map { $0.id == renamingID } ?? true
     }
 
     private func importCollection(_ result: Result<URL, Error>) {

@@ -53,10 +53,31 @@ final class FolkStore {
         return collections.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
+    /// The collection with this ID, or the one it was merged into after syncing with another device.
     func collection(id: String) -> Collection? {
-        var descriptor = FetchDescriptor<Collection>(predicate: #Predicate { $0.id == id })
+        storedCollection(id: id) ?? resolvedCollectionID(id).flatMap(storedCollection(id:))
+    }
+
+    private func storedCollection(id: String) -> Collection? {
+        // Sorted, so a duplicate synced in before SyncMerger runs reads the same as after
+        var descriptor = FetchDescriptor<Collection>(predicate: #Predicate { $0.id == id }, sortBy: [SortDescriptor(\.name)])
         descriptor.fetchLimit = 1
         return try? context.fetch(descriptor).first
+    }
+
+    /// Follows CollectionAlias rows from a merged collection's ID to the ID that holds its entries now.
+    /// Nil when the ID was never merged.
+    func resolvedCollectionID(_ id: String) -> String? {
+        var current = id
+        var seen: Set<String> = [id]
+        while true {
+            let oldID = current
+            var descriptor = FetchDescriptor<CollectionAlias>(predicate: #Predicate { $0.oldID == oldID }, sortBy: [SortDescriptor(\.newID)])
+            descriptor.fetchLimit = 1
+            guard let next = (try? context.fetch(descriptor).first)?.newID, seen.insert(next).inserted else { break }
+            current = next
+        }
+        return current == id ? nil : current
     }
 
     func collection(named name: String) -> Collection? {
@@ -88,12 +109,12 @@ final class FolkStore {
         }
         collection.name = trimmed
         try save()
-        index(entries: collection.entries, collections: [collection])
+        index(entries: collection.allEntries, collections: [collection])
         FolkShortcuts.updateAppShortcutParameters()
     }
 
     func deleteCollection(_ collection: Collection) throws {
-        let lookupKeys = collection.entries.map(\.lookupKey)
+        let lookupKeys = collection.allEntries.map(\.lookupKey)
         let collectionID = collection.id
         context.delete(collection)
         try save()
@@ -104,7 +125,7 @@ final class FolkStore {
     /// Deletes every entry in a collection. Returns how many were deleted.
     @discardableResult
     func clearCollection(_ collection: Collection) throws -> Int {
-        let entries = collection.entries
+        let entries = collection.allEntries
         let lookupKeys = entries.map(\.lookupKey)
         entries.forEach(context.delete)
         try save()
@@ -140,12 +161,23 @@ final class FolkStore {
 
     // MARK: - Reading entries
 
-    /// Live (not expired) entries, sorted by key.
+    /// Live (not expired) entries, sorted by key. If sync brought in a second row for a key that
+    /// SyncMerger hasn't merged yet, only the row it would keep is returned, the same one `entry` reads.
     func entries(in collection: Collection) -> [Entry] {
         let date = now()
-        return collection.entries
+        return Self.oneRowPerKey(collection.allEntries)
             .filter { !$0.isExpired(at: date) }
             .sorted { $0.key.localizedStandardCompare($1.key) == .orderedAscending }
+    }
+
+    /// The preferred row for each lookup key (see `Entry.isPreferred`).
+    static func oneRowPerKey(_ entries: [Entry]) -> [Entry] {
+        var preferred: [String: Entry] = [:]
+        for entry in entries {
+            if let current = preferred[entry.lookupKey], !Entry.isPreferred(entry, over: current) { continue }
+            preferred[entry.lookupKey] = entry
+        }
+        return entries.filter { preferred[$0.lookupKey] === $0 }
     }
 
     /// The live entry for `key`. An expired entry reads as missing; `purgeExpired()` deletes it later.
@@ -153,16 +185,34 @@ final class FolkStore {
         entry(lookupKey: lookupKey(key, in: collection))
     }
 
+    /// The live entry for a lookup key. A key whose collection was merged into another after syncing is found there.
     func entry(lookupKey: String) -> Entry? {
-        guard let entry = storedEntry(lookupKey: lookupKey), !entry.isExpired(at: now()) else { return nil }
+        let entry = storedEntry(lookupKey: lookupKey) ?? Self.splitLookupKey(lookupKey).flatMap { collectionID, key in
+            resolvedCollectionID(collectionID).flatMap { storedEntry(lookupKey: Entry.lookupKey(collectionID: $0, key: key)) }
+        }
+        guard let entry, !entry.isExpired(at: now()) else { return nil }
         return entry
     }
 
     /// The stored entry for a lookup key, including an expired one that hasn't been purged yet.
+    /// If sync brought in a second row that SyncMerger hasn't merged yet, the one it will keep.
     private func storedEntry(lookupKey: String) -> Entry? {
-        var descriptor = FetchDescriptor<Entry>(predicate: #Predicate { $0.lookupKey == lookupKey })
-        descriptor.fetchLimit = 1
-        return try? context.fetch(descriptor).first
+        let descriptor = FetchDescriptor<Entry>(predicate: #Predicate { $0.lookupKey == lookupKey })
+        let rows = (try? context.fetch(descriptor)) ?? []
+        return rows.dropFirst().reduce(rows.first) { best, row in
+            best.map { Entry.isPreferred(row, over: $0) ? row : $0 }
+        }
+    }
+
+    /// Now, at the precision CloudKit stores dates with, for timestamps that sync compares.
+    private func timestamp() -> Date {
+        Entry.timestamp(now())
+    }
+
+    /// Splits "<collection id>\u{1F}<key>" into its parts.
+    nonisolated static func splitLookupKey(_ lookupKey: String) -> (collectionID: String, key: String)? {
+        guard let separator = lookupKey.firstIndex(of: "\u{1F}") else { return nil }
+        return (String(lookupKey[..<separator]), String(lookupKey[lookupKey.index(after: separator)...]))
     }
 
     private func lookupKey(_ key: String, in collection: Collection) -> String {
@@ -238,14 +288,14 @@ final class FolkStore {
         guard newKey != entry.key else { return }
         guard self.entry(newKey, in: collection) == nil else { throw FolkError.keyExists(newKey) }
         if let expired = storedEntry(lookupKey: lookupKey(newKey, in: collection)) {
-            // Free the unique lookup key held by an expired entry before taking it
+            // Free the lookup key held by an expired entry before taking it
             context.delete(expired)
             try save()
         }
         let oldLookupKey = entry.lookupKey
         entry.key = newKey
         entry.lookupKey = Entry.lookupKey(collectionID: collection.id, key: newKey)
-        entry.updatedAt = now()
+        entry.updatedAt = timestamp()
         try save()
         deindex(lookupKeys: [oldLookupKey])
         index(entries: [entry])
@@ -464,7 +514,8 @@ final class FolkStore {
 
     /// Every live entry as `{key: value}`.
     func dictionary(of collection: Collection) -> JSONValue {
-        .object(Dictionary(uniqueKeysWithValues: entries(in: collection).map { ($0.key, $0.value.json) }))
+        // entries(in:) has one row per key; keep the first anyway, so a duplicate can never trap here
+        .object(Dictionary(entries(in: collection).map { ($0.key, $0.value.json) }, uniquingKeysWith: { first, _ in first }))
     }
 
     /// Sets many keys at once. `replace` also deletes keys that aren't in `values`. Returns the number of keys written.
@@ -472,7 +523,7 @@ final class FolkStore {
     func setValues(_ values: [String: JSONValue], in collection: Collection, mode: UpdateMode) throws -> Int {
         if mode == .replace {
             let keep = Set(values.keys)
-            let removed = collection.entries.filter { !keep.contains($0.key) }
+            let removed = collection.allEntries.filter { !keep.contains($0.key) }
             let lookupKeys = removed.map(\.lookupKey)
             removed.forEach(context.delete)
             deindex(lookupKeys: lookupKeys)
@@ -515,15 +566,14 @@ final class FolkStore {
         let entry: Entry
         if let existing {
             existing.value = value
-            existing.updatedAt = now()
+            existing.updatedAt = timestamp()
             entry = existing
-        } else if let expired = storedEntry(lookupKey: lookupKey(key, in: collection)) {
-            // The key's lookup key is unique, so reuse an expired row that hasn't been purged as a new entry
-            expired.value = value
-            expired.createdAt = now()
-            expired.updatedAt = now()
-            entry = expired
         } else {
+            // An expired row that hasn't been purged still holds the key. Replace it with a new row rather
+            // than reuse it: another device may purge the old row, and its delete must not take the new value.
+            if let expired = storedEntry(lookupKey: lookupKey(key, in: collection)) {
+                context.delete(expired)
+            }
             entry = Entry(key: key, value: value, collectionID: collection.id, now: now())
             context.insert(entry)
             entry.collection = collection

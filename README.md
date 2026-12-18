@@ -86,6 +86,15 @@ Keys and collections are searchable in Spotlight.
 2. **Add Entry**: *Dictionary* to *Mood*
 3. Later: **Find Entries Where** in *Mood* where `energy` *is less than* `3`
 
+### iCloud sync
+
+Your collections and entries stay the same on every iPhone and iPad signed in to your iCloud account. Sync is on by default. You can turn it off with the **iCloud Sync** switch in Settings (the gear button). A change takes effect the next time you open the app, and turning sync off keeps the data that's on the device.
+
+- Data is stored in your private iCloud database. Only you can access it.
+- Each device keeps a full copy, so shortcuts read and write locally and work offline. Changes reach your other devices within moments when they're online, but a shortcut on one device can briefly read a value that another device just changed.
+- If the same key is changed on two devices before they sync, the most recent change wins.
+- If two devices each have a collection with the same name, such as "Settings", they merge into one. When a key exists in both, the most recently updated value is kept. Shortcuts that point to either collection keep working.
+
 ### Upgrading from version 1.0
 
 Records from version 1.0 are converted automatically on first launch, and nothing is lost:

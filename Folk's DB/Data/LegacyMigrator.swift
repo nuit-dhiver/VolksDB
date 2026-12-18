@@ -3,7 +3,8 @@
 //  Folk's DB
 //
 //  Converts version 1.0 data on launch:
-//  - duplicate collection names get a suffix ("Mood (2)"), since names are now unique
+//  - duplicate collection names get a suffix ("Mood (2)"), since names are now unique. Only while there are
+//    records to convert: other duplicates come from iCloud sync, and SyncMerger merges those instead.
 //  - each record becomes a dictionary entry whose key is the old record ID
 //  Safe to run on every launch: once converted, there's nothing left to do. Everything is saved at once.
 //
@@ -17,14 +18,12 @@ enum LegacyMigrator {
     /// Returns the number of records converted.
     @discardableResult
     static func migrate(_ context: ModelContext, now: Date = .now) throws -> Int {
-        let collections = try context.fetch(FetchDescriptor<Collection>(sortBy: [SortDescriptor(\.name)]))
-        renameDuplicates(collections)
-
         let records = try context.fetch(FetchDescriptor<KeyValueData>())
-        guard !records.isEmpty else {
-            if context.hasChanges { try context.save() }
-            return 0
-        }
+        guard !records.isEmpty else { return 0 }
+
+        // Sorted by name, then ID, so the same collection keeps its name on every run and every device
+        let collections = try context.fetch(FetchDescriptor<Collection>(sortBy: [SortDescriptor(\.name), SortDescriptor(\.id)]))
+        renameDuplicates(collections)
 
         var recovered: Collection?
         var usedLookupKeys = Set(try context.fetch(FetchDescriptor<Entry>()).map(\.lookupKey))

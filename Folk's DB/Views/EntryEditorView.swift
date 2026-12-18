@@ -11,8 +11,12 @@ struct EntryEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var context
 
-    let collection: Collection
-    let entry: Entry? // nil when adding a new key
+    // IDs and the loaded key rather than live models after loading: iCloud sync may merge the collection
+    // away or replace the entry while this is open, and saving then goes to whatever holds them now
+    let collectionID: String
+    let entry: Entry? // nil when adding a new key; read only when loading
+    @State private var originalKey: String?
+    @State private var collectionName = ""
 
     @State private var key = ""
     @State private var kind: ValueKind = .text
@@ -28,11 +32,13 @@ struct EntryEditorView: View {
     @State private var loaded = false
 
     private var store: FolkStore { FolkStore(context: context) }
+    private var collection: Collection? { store.collection(id: collectionID) }
 
     private var trimmedKey: String { key.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     private var keyTaken: Bool {
-        !trimmedKey.isEmpty && trimmedKey != entry?.key && store.entry(trimmedKey, in: collection) != nil
+        guard !trimmedKey.isEmpty, trimmedKey != originalKey, let collection else { return false }
+        return store.entry(trimmedKey, in: collection) != nil
     }
 
     var body: some View {
@@ -133,9 +139,11 @@ struct EntryEditorView: View {
     private func load() {
         guard !loaded else { return }
         loaded = true
+        collectionName = collection?.name ?? ""
         guard let entry else { return }
         let value = entry.value
         key = entry.key
+        originalKey = entry.key
         kind = value.kind
         // Fill every editor from the current value, so switching the type carries it over where it makes sense
         text = value.displayText
@@ -183,9 +191,10 @@ struct EntryEditorView: View {
             let value = try buildValue()
             let newKey = try store.validKey(key)
             let expiry: Expiry = hasExpiry ? .at(expiresAt) : .clear
-            if let entry, newKey != entry.key {
-                try store.renameKey(entry.key, to: newKey, in: collection)
-            } else if entry == nil, store.entry(newKey, in: collection) != nil {
+            guard let collection else { throw FolkError.collectionNotFound(collectionName) }
+            if let originalKey, newKey != originalKey {
+                try store.renameKey(originalKey, to: newKey, in: collection)
+            } else if originalKey == nil, store.entry(newKey, in: collection) != nil {
                 throw FolkError.keyExists(newKey)
             }
             try store.set(value, for: newKey, in: collection, expiry: expiry)
