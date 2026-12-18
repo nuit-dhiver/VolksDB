@@ -19,6 +19,7 @@ struct ContentView: View {
 
     @State private var showAddCollectionSheet = false
     @State private var showImporter = false
+    @State private var showSettings = false
     @State private var path: [Route] = []
     @State private var searchText = ""
     @State private var renaming: Collection?
@@ -39,7 +40,7 @@ struct ContentView: View {
                     ForEach(visibleCollections) { collection in
                         NavigationLink(value: Route.collection(id: collection.id)) {
                             LabeledContent(collection.name) {
-                                Text("\(collection.entries.count)")
+                                Text("\(collection.allEntries.count)")
                             }
                         }
                         .contextMenu {
@@ -86,11 +87,19 @@ struct ContentView: View {
                 }
             }
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Settings", systemImage: "gearshape") {
+                        showSettings = true
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button("Import", systemImage: "square.and.arrow.down") {
                         showImporter = true
                     }
                 }
+            }
+            .sheet(isPresented: $showSettings) {
+                SettingsView()
             }
             .sheet(isPresented: $showAddCollectionSheet) {
                 AddCollectionView { name in

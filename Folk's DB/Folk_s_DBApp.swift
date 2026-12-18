@@ -12,8 +12,14 @@ import SwiftData
 @main
 
 struct KeyValueStoreApp: App {
+    @Environment(\.scenePhase) private var scenePhase
+    private let sync: SyncCoordinator?
+
     init() {
         let container = Persistence.shared
+        #if DEBUG
+        print("Store: \(container.configurations.first?.url.path ?? "?"), sync: \(Persistence.syncState)")
+        #endif
         // Lets App Intents and entity queries resolve `@Dependency var container: ModelContainer`
         AppDependencyManager.shared.add(dependency: container)
 
@@ -37,6 +43,15 @@ struct KeyValueStoreApp: App {
             FolkShortcuts.updateAppShortcutParameters()
             defaults.set(Self.spotlightIndexVersion, forKey: Self.spotlightIndexVersionKey)
         }
+
+        // Merge what iCloud brought in since the last launch, then keep watching
+        if Persistence.syncState == .on {
+            let sync = SyncCoordinator(container: container)
+            sync.start()
+            self.sync = sync
+        } else {
+            sync = nil
+        }
     }
 
     private static let spotlightIndexVersionKey = "spotlightIndexVersion"
@@ -46,6 +61,9 @@ struct KeyValueStoreApp: App {
         WindowGroup {
             ContentView()
                 .modelContainer(Persistence.shared)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active { sync?.processChanges() }
         }
     }
 }

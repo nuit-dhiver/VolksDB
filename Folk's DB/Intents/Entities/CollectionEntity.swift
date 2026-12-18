@@ -45,7 +45,7 @@ struct CollectionEntity: AppEntity, IndexedEntity {
     }
 
     init(_ collection: Collection) {
-        self.init(id: collection.id, name: collection.name, entryCount: collection.entries.count)
+        self.init(id: collection.id, name: collection.name, entryCount: collection.allEntries.count)
     }
 }
 

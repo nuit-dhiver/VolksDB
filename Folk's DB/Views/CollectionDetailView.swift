@@ -49,7 +49,7 @@ struct CollectionDetailView: View {
             }
         }
         .overlay {
-            if collection.entries.isEmpty {
+            if collection.allEntries.isEmpty {
                 ContentUnavailableView(
                     "No Keys Yet",
                     systemImage: "key",
