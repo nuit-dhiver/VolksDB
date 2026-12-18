@@ -19,8 +19,9 @@ A datastore for iOS devices, designed to serve as an alternative to traditional 
 ### Installation from source
 1. Clone the repository:
    ```bash
-   git clone https://github.com/nuit-dhiver/folk-s-db
-   
+   git clone https://github.com/nuit-dhiver/VolksDB.git
+   ```
+
 2. Open the project in Xcode and build the app to your iOS device.
 
 ### Usage
