@@ -138,7 +138,6 @@ struct ContentView: View {
         .onAppIntentExecution(OpenEntryIntent.self) { intent in
             path = [.collection(id: intent.target.collectionID, openKey: intent.target.key)]
         }
-        Text("Made with 😐 in Germany")
     }
 
     private var canRename: Bool {
