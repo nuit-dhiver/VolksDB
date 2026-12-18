@@ -7,7 +7,26 @@
 import SwiftUI
 import SwiftData
 
+/// Looks the collection up by ID on every change, so if iCloud sync merges it into another collection
+/// the screen moves to that one (the ID resolves through its alias) instead of showing a deleted model.
 struct CollectionDetailView: View {
+    @Environment(\.modelContext) private var context
+    @Query private var collections: [Collection] // Only here to re-render when collections change
+    let collectionID: String
+    var openKey: String? = nil
+
+    var body: some View {
+        let _ = collections.count
+        if let collection = FolkStore(context: context).collection(id: collectionID) {
+            CollectionDetailContent(collection: collection, openKey: openKey)
+                .id(collection.persistentModelID) // A merge swaps the model: start fresh, closing any open editor
+        } else {
+            ContentUnavailableView("Collection Not Found", systemImage: "tray")
+        }
+    }
+}
+
+private struct CollectionDetailContent: View {
     @Environment(\.modelContext) private var context
     @Bindable var collection: Collection
     var openKey: String? = nil // Set when opened from Shortcuts or Spotlight
@@ -80,7 +99,7 @@ struct CollectionDetailView: View {
             }
         }
         .sheet(item: $editing) { target in
-            EntryEditorView(collection: collection, entry: target.entry)
+            EntryEditorView(collectionID: collection.id, entry: target.entry)
         }
         .task(id: openKey) {
             if let openKey, let entry = store.entry(openKey, in: collection) {

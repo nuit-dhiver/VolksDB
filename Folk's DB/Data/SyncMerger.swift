@@ -6,7 +6,10 @@
 //  - the same collection name created on two devices: the collection with the smallest ID keeps its
 //    entries and takes the other's, and a CollectionAlias points the old ID to it
 //  - the same key written on two devices: the most recently updated value wins
-//  Every choice depends only on the data, so each device makes the same one and they converge.
+//  Every choice depends only on data that is identical on every device, so each device makes the same one
+//  and they converge. When two rows can't be told apart, both are kept: if two devices each deleted a
+//  different one, nothing would be left. Timestamps are compared in whole milliseconds, the precision
+//  CloudKit keeps, so a row's own device and the others see the same order.
 //  Safe to run any time: with no duplicates there's nothing to do. Everything is saved at once.
 //
 import Foundation
@@ -23,9 +26,12 @@ struct SyncMerger {
         var changedCollections: [Collection] = []
         /// IDs of collections that were merged away
         var removedCollectionIDs: [String] = []
+        /// Every entry and collection this pass deleted. After the save, SwiftData no longer reports
+        /// `isDeleted` for them, so callers filter on this before touching models they fetched earlier.
+        var deletedModels: Set<PersistentIdentifier> = []
 
         var isEmpty: Bool {
-            changedEntries.isEmpty && removedLookupKeys.isEmpty && changedCollections.isEmpty && removedCollectionIDs.isEmpty
+            changedEntries.isEmpty && removedLookupKeys.isEmpty && changedCollections.isEmpty && removedCollectionIDs.isEmpty && deletedModels.isEmpty
         }
     }
 
@@ -61,11 +67,16 @@ struct SyncMerger {
                 let ordered = group.sorted(by: Self.collectionOrder)
                 let winner = ordered[0]
                 survivors.append(winner)
-                guard ordered.count > 1 else { continue }
+                var merged = false
                 for loser in ordered.dropFirst() {
+                    guard !Self.indistinguishable(loser, winner) else {
+                        survivors.append(loser) // Same ID and name: no order every device agrees on, so keep both
+                        continue
+                    }
                     try move(loser, into: winner, result: &result, touched: &touched)
+                    merged = true
                 }
-                if !result.changedCollections.contains(where: { $0 === winner }) {
+                if merged, !result.changedCollections.contains(where: { $0 === winner }) {
                     result.changedCollections.append(winner)
                 }
             }
@@ -76,6 +87,10 @@ struct SyncMerger {
     /// The collection that survives a merge comes first: the smallest ID, then the smallest name.
     private static func collectionOrder(_ lhs: Collection, _ rhs: Collection) -> Bool {
         lhs.id != rhs.id ? lhs.id < rhs.id : lhs.name < rhs.name
+    }
+
+    private static func indistinguishable(_ lhs: Collection, _ rhs: Collection) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name
     }
 
     private func move(_ loser: Collection, into winner: Collection, result: inout Result, touched: inout Set<String>) throws {
@@ -96,6 +111,7 @@ struct SyncMerger {
             context.insert(CollectionAlias(oldID: loser.id, newID: winner.id, createdAt: now))
             result.removedCollectionIDs.append(loser.id)
         }
+        result.deletedModels.insert(loser.persistentModelID)
         context.delete(loser)
     }
 
@@ -112,34 +128,31 @@ struct SyncMerger {
         }
         var deleted: Set<PersistentIdentifier> = []
         for group in Dictionary(grouping: entries, by: \.lookupKey).values where group.count > 1 {
-            let ordered = group.sorted(by: Self.entryOrder)
-            for loser in ordered.dropFirst() {
+            let ordered = group.sorted(by: Entry.isPreferred)
+            var changed = false
+            // A loser that ties with the winner on every compared value is the same content: keep it,
+            // since devices could disagree on which copy to delete. A later write to the key breaks the tie.
+            for loser in ordered.dropFirst() where Entry.isPreferred(ordered[0], over: loser) {
                 deleted.insert(loser.persistentModelID)
                 context.delete(loser)
+                changed = true
             }
-            result.changedEntries.append(ordered[0])
+            if changed { result.changedEntries.append(ordered[0]) }
         }
         // The winner keeps the lookup key, so Spotlight keeps its item; drop deleted losers from the list
         result.changedEntries.removeAll { deleted.contains($0.persistentModelID) }
-    }
-
-    /// The entry that survives comes first: the latest update, then the latest creation, then the larger value.
-    private static func entryOrder(_ lhs: Entry, _ rhs: Entry) -> Bool {
-        if lhs.updatedAt != rhs.updatedAt { return lhs.updatedAt > rhs.updatedAt }
-        if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
-        if lhs.json != rhs.json { return lhs.json > rhs.json }
-        return lhs.kindRaw > rhs.kindRaw
+        result.deletedModels.formUnion(deleted)
     }
 
     // MARK: - Aliases
 
+    /// Removes only aliases that point to themselves, which every device removes alike. Identical aliases
+    /// (each device that ran the same merge adds one) are kept: if two devices each deleted the other's,
+    /// none would be left. Aliases with different targets are resolved in `FolkStore.resolvedCollectionID`.
     private func removeDuplicateAliases() throws {
         let aliases = try context.fetch(FetchDescriptor<CollectionAlias>())
-        for group in Dictionary(grouping: aliases, by: \.oldID).values {
-            let ordered = group.sorted { $0.newID < $1.newID }
-            for alias in ordered where alias !== ordered[0] || alias.oldID == alias.newID {
-                context.delete(alias)
-            }
+        for alias in aliases where alias.oldID == alias.newID {
+            context.delete(alias)
         }
     }
 }

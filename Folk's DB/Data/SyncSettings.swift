@@ -13,6 +13,10 @@ enum SyncSettings {
 
     /// On unless the user turned it off.
     static var isEnabled: Bool {
-        UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
+        #if DEBUG && targetEnvironment(simulator)
+        // Seeding demo data deletes everything, which must never reach the iCloud account the simulator uses
+        if ProcessInfo.processInfo.arguments.contains(DemoData.launchArgument) { return false }
+        #endif
+        return UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
     }
 }

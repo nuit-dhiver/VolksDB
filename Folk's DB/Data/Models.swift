@@ -57,8 +57,8 @@ final class Entry {
         self.json = value.json.jsonText
         self.textValue = value.displayText
         self.numberValue = value.sortNumber
-        self.createdAt = now
-        self.updatedAt = now
+        self.createdAt = Entry.timestamp(now)
+        self.updatedAt = Entry.timestamp(now)
         self.expiresAt = expiresAt
     }
 
@@ -80,6 +80,28 @@ final class Entry {
 
     func isExpired(at date: Date) -> Bool {
         expiresAt.map { $0 <= date } ?? false
+    }
+
+    /// Whether `lhs` should be kept over `rhs` when both hold the same lookup key (rows synced in from
+    /// two devices): the latest update, then the latest creation, then the larger value. Uses only data
+    /// that is identical on every device, so each device picks the same row. False when they tie.
+    static func isPreferred(_ lhs: Entry, over rhs: Entry) -> Bool {
+        let (lhsUpdated, rhsUpdated) = (milliseconds(lhs.updatedAt), milliseconds(rhs.updatedAt))
+        if lhsUpdated != rhsUpdated { return lhsUpdated > rhsUpdated }
+        let (lhsCreated, rhsCreated) = (milliseconds(lhs.createdAt), milliseconds(rhs.createdAt))
+        if lhsCreated != rhsCreated { return lhsCreated > rhsCreated }
+        if lhs.json != rhs.json { return lhs.json > rhs.json }
+        return lhs.kindRaw > rhs.kindRaw
+    }
+
+    /// Whole milliseconds since 1970, the precision CloudKit stores dates with.
+    static func milliseconds(_ date: Date) -> Int64 {
+        Int64((date.timeIntervalSince1970 * 1000).rounded())
+    }
+
+    /// A timestamp at the precision CloudKit stores, so the writing device and the others hold the same value.
+    static func timestamp(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: Double(milliseconds(date)) / 1000)
     }
 }
 

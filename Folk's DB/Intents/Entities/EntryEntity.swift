@@ -93,7 +93,13 @@ struct EntryEntity: AppEntity, IndexedEntity {
     }
 
     init(_ entry: Entry) {
-        id = entry.lookupKey
+        self.init(entry, id: entry.lookupKey)
+    }
+
+    /// `id` overrides the entry's own lookup key: a query answers with the identifier it was asked for,
+    /// even when that key's collection has since been merged into another one.
+    init(_ entry: Entry, id: String) {
+        self.id = id
         collectionID = entry.collection?.id ?? ""
         typed = entry.value
         key = entry.key
@@ -154,7 +160,15 @@ struct EntryQuery: EntityPropertyQuery {
     @MainActor
     func entities(for identifiers: [EntryEntity.ID]) async throws -> [EntryEntity] {
         let store = FolkStore(container: container)
-        return identifiers.compactMap(store.entry(lookupKey:)).map(EntryEntity.init)
+        var missing: [String] = []
+        let found = identifiers.compactMap { id in
+            if let entry = store.entry(lookupKey: id) { return EntryEntity(entry, id: id) }
+            missing.append(id)
+            return nil
+        }
+        // An ID that leads nowhere may be a stale Spotlight item, such as a key renamed on another device
+        store.deindex(lookupKeys: missing)
+        return found
     }
 
     @MainActor

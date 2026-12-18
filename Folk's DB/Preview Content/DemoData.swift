@@ -17,6 +17,10 @@ enum DemoData {
         // Seeding deletes everything, so never on a real device that may hold real data
         #if targetEnvironment(simulator)
         guard ProcessInfo.processInfo.arguments.contains(launchArgument) else { return }
+        // This launch doesn't sync (SyncSettings), and later ones mustn't upload the demo set or its deletes
+        // either, so leave sync off. Turn it back on in Settings deliberately.
+        UserDefaults.standard.set(false, forKey: SyncSettings.enabledKey)
+        print("Seeding demo data: iCloud Sync is now off in Settings")
         do {
             try seed(container)
         } catch {
